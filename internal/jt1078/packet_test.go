@@ -8,6 +8,16 @@ import (
 	"testing"
 )
 
+// oneByteReader 模拟 TCP 每次只交付一个字节，验证缓冲读取器能跨多次 Read 拼包。
+type oneByteReader struct{ source io.Reader }
+
+func (r oneByteReader) Read(dst []byte) (int, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	return r.source.Read(dst[:1])
+}
+
 // packet 按 JT/T 1078 视频包字段顺序构造测试数据。
 func packet(phone []byte, channel, frameType, fragment byte, seq uint16, payload []byte) []byte {
 	b := append([]byte{}, magic...)
@@ -44,6 +54,34 @@ func TestReadPacketBoundariesAndPhoneModes(t *testing.T) {
 	}
 	if _, err = r.Read(); err != io.EOF {
 		t.Fatalf("EOF = %v", err)
+	}
+}
+
+// TestReadAfterSyncWithOneByteChunks 验证 sync 消费同步头后，ReadFull 从偏移 4 接着读取。
+func TestReadAfterSyncWithOneByteChunks(t *testing.T) {
+	firstPayload := []byte{0xaa, 0x30, 0x31, 0x63, 0x64, 0xbb}
+	first := packet([]byte{0x01, 0x39, 0x12, 0x34, 0x56, 0x78}, 2, 0, 0, 0x1234, firstPayload)
+	second := packet([]byte{0, 0, 0, 0, 0, 0x01, 0x39, 0x12, 0x34, 0x56}, 3, 1, 0, 0x1235, []byte{0xcc})
+	data := append(append([]byte{0xff, 0xee}, first...), second...)
+	r := NewReader(oneByteReader{source: bytes.NewReader(data)})
+
+	p, err := r.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Phone != "13912345678" || p.Channel != 2 || p.FrameType != 0 || p.Sequence != 0x1234 || p.Timestamp != 1234 || !bytes.Equal(p.Payload, firstPayload) {
+		t.Fatalf("6 字节手机号包解析错误：%+v", p)
+	}
+
+	p, err = r.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Phone != "139123456" || p.Channel != 3 || p.FrameType != 1 || p.Sequence != 0x1235 || !bytes.Equal(p.Payload, []byte{0xcc}) {
+		t.Fatalf("10 字节手机号包解析错误：%+v", p)
+	}
+	if _, err := r.Read(); err != io.EOF {
+		t.Fatalf("结束时应返回 EOF，实际为 %v", err)
 	}
 }
 

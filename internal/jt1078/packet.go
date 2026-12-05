@@ -40,8 +40,8 @@ func NewReader(r io.Reader) *Reader {
 
 }
 
-// sync 丢弃同步标识之前的杂字节，找到下一包的起点。
-// 找到  开头是 0x30, 0x31, 0x63, 0x64
+// sync 丢弃同步标识之前的杂字节，并消费完整的 4 字节同步标识。
+// 返回后 r.r 的下一个待读字节是包头偏移 4，即紧随标识的 RTP 头字段。
 func (r *Reader) sync() error {
 	var window [4]byte
 	for {
@@ -60,34 +60,40 @@ func (r *Reader) sync() error {
 // Read 从字节流中读取一个完整包；无效的手机号或分包标志会被跳过。
 func (r *Reader) Read() (Packet, error) {
 	for {
-		// 保证先找到 0x30, 0x31, 0x63, 0x64 头
+		// sync 已读掉偏移 0～3 的同步头；后续读取仍使用同一个 bufio.Reader。
+		// 即使底层 TCP 数据被预读到缓冲区，ReadFull 也会从偏移 4 继续读取。
 		if err := r.sync(); err != nil {
 			return Packet{}, err
 		}
 
 		// 先读取固定的 RTP 字段和前 6 字节手机号。
 		// 与 Python 版一致，手机号前 4 字节全零时按 10 字节扩展格式解析。
-		base := make([]byte, 10)
-		// 实参 到形参 值传递时,base 和传到函数内的base本质上是同一块内存区域 这是go本身的特性
-		//
+		base := make([]byte, 10) // 包头偏移 4～13：4 字节 RTP 字段(好像是控制信息和包序号)
+		// + 前 6 字节手机号。
 		if _, err := io.ReadFull(r.r, base); err != nil {
 			return Packet{}, err
 		}
-		// 默认手机号长度是6个字节，
-		//如果发现前面四个字节是0x00000000,则其是扩展的10字节的手机号
+		// base[4:8] 对应包头偏移 8～11，即手机号的前 4 字节。
+		// 与 Python 版相同：这 4 字节全零时，按 10 字节手机号处理。
 		phoneLen := 6
 		if bytes.Equal(base[4:8], []byte{0, 0, 0, 0}) {
 			phoneLen = 10
 		}
 
-		// 接着读取可选的手机号扩展，以及通道号和数据类型/分包标志。
+		// 6 字节模式读取偏移 14～15；10 字节模式读取偏移 14～19。
+		// 随后的 tail 分别从偏移 16 或 20 开始。
 		rest := make([]byte, phoneLen-6+2)
 		if _, err := io.ReadFull(r.r, rest); err != nil {
 			return Packet{}, err
 		}
 		header := append(append([]byte{}, magic...), base...)
 		header = append(header, rest...)
-		frameType := header[9+phoneLen] >> 4
+		//上述代码把  []byte{0x30, 0x31, 0x63, 0x64} 、RTP的手机号的前面4个字节、
+		//          手机号部分(6或10个字节)、手机号后面的两个字节(逻辑通道号，数据类型及分包标记)。
+		//          全部组合到header中。
+
+		frameType := header[9+phoneLen] >> 4 // 数据类型
+		// 分包标记 0x00是完整包 0x01首包  0x02 最后一个分包  0x03 中间的分包
 		fragment := header[9+phoneLen] & 0x0f
 		// 视频包在 8 字节时间戳后有两个 2 字节帧间隔；
 		// 音频和透传包没有帧间隔，所以包头比视频包短 4 字节。
@@ -109,11 +115,16 @@ func (r *Reader) Read() (Packet, error) {
 			continue
 		}
 		return Packet{
-			Phone: phone, Channel: header[8+phoneLen],
-			PayloadType: header[5] & 0x7f, FrameType: frameType,
-			Fragment: fragment, Marker: header[5]&0x80 != 0,
+			Phone:       phone,
+			Channel:     header[8+phoneLen], // 通道编号
+			PayloadType: header[5] & 0x7f,   // 可以从中获取到编码信息0x98是h264 0x99是h265
+			// 1是G.721   2是G.722  3是G.723  ...
+			FrameType: frameType,           // 比如 0（关键帧）  1  2 是视频帧
+			Fragment:  fragment,            // 分包类型
+			Marker:    header[5]&0x80 != 0, // M标记， 其和Fragment有一些重复。Fragment的信息更丰富一些
 			Sequence:  binary.BigEndian.Uint16(header[6:8]),
-			Timestamp: binary.BigEndian.Uint64(tail[:8]), Payload: payload,
+			Timestamp: binary.BigEndian.Uint64(tail[:8]),
+			Payload:   payload,
 		}, nil
 	}
 }
