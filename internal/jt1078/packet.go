@@ -10,7 +10,9 @@ import (
 	"strings"
 )
 
-// magic 是 JT/T 1078 包头的四字节同步标识。
+// magic 是 JT/T 1078 包头的四字节同步标识。其是1078数据中中重要的一个标记。
+// 在go中 byte和uint8是一样的， 其是别名关系。
+
 var magic = []byte{0x30, 0x31, 0x63, 0x64}
 
 // Packet 表示一个完整媒体包；Timestamp 使用设备提供的毫秒时间戳。
@@ -32,28 +34,52 @@ type Reader struct {
 	r *bufio.Reader
 }
 
-// NewReader 为一个 TCP 连接创建带缓冲的包读取器。
+// NewReader 为一个 TCP 连接创建带缓冲的包读取器。缓冲为64kb
 func NewReader(r io.Reader) *Reader {
 	return &Reader{r: bufio.NewReaderSize(r, 64*1024)}
 
 }
 
+// sync 丢弃同步标识之前的杂字节，找到下一包的起点。
+// 找到  开头是 0x30, 0x31, 0x63, 0x64
+func (r *Reader) sync() error {
+	var window [4]byte
+	for {
+		b, err := r.r.ReadByte()
+		if err != nil {
+			return err
+		}
+		copy(window[:3], window[1:]) // 实现一个左移效果
+		window[3] = b
+		if bytes.Equal(window[:], magic) {
+			return nil
+		}
+	}
+}
+
 // Read 从字节流中读取一个完整包；无效的手机号或分包标志会被跳过。
 func (r *Reader) Read() (Packet, error) {
 	for {
+		// 保证先找到 0x30, 0x31, 0x63, 0x64 头
 		if err := r.sync(); err != nil {
 			return Packet{}, err
 		}
+
 		// 先读取固定的 RTP 字段和前 6 字节手机号。
 		// 与 Python 版一致，手机号前 4 字节全零时按 10 字节扩展格式解析。
 		base := make([]byte, 10)
+		// 实参 到形参 值传递时,base 和传到函数内的base本质上是同一块内存区域 这是go本身的特性
+		//
 		if _, err := io.ReadFull(r.r, base); err != nil {
 			return Packet{}, err
 		}
+		// 默认手机号长度是6个字节，
+		//如果发现前面四个字节是0x00000000,则其是扩展的10字节的手机号
 		phoneLen := 6
 		if bytes.Equal(base[4:8], []byte{0, 0, 0, 0}) {
 			phoneLen = 10
 		}
+
 		// 接着读取可选的手机号扩展，以及通道号和数据类型/分包标志。
 		rest := make([]byte, phoneLen-6+2)
 		if _, err := io.ReadFull(r.r, rest); err != nil {
@@ -89,22 +115,6 @@ func (r *Reader) Read() (Packet, error) {
 			Sequence:  binary.BigEndian.Uint16(header[6:8]),
 			Timestamp: binary.BigEndian.Uint64(tail[:8]), Payload: payload,
 		}, nil
-	}
-}
-
-// sync 丢弃同步标识之前的杂字节，找到下一包的起点。
-func (r *Reader) sync() error {
-	var window [4]byte
-	for {
-		b, err := r.r.ReadByte()
-		if err != nil {
-			return err
-		}
-		copy(window[:3], window[1:])
-		window[3] = b
-		if bytes.Equal(window[:], magic) {
-			return nil
-		}
 	}
 }
 
