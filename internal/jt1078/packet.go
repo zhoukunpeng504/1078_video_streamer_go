@@ -95,21 +95,23 @@ func (r *Reader) Read() (Packet, error) {
 		frameType := header[9+phoneLen] >> 4 // 数据类型
 		// 分包标记 0x00是完整包 0x01首包  0x02 最后一个分包  0x03 中间的分包
 		fragment := header[9+phoneLen] & 0x0f
-		// 视频包在 8 字节时间戳后有两个 2 字节帧间隔；
-		// 音频和透传包没有帧间隔，所以包头比视频包短 4 字节。
+		// 视频包在 8 字节时间戳后有两个 2 字节帧间隔  还有一个2字节的payload长度；
+		// 音频和透传包没有帧间隔，所以包头比视频包短 4 字节。其结构是：8 字节时间戳 + 2字节的payload长度
 		tailLen := 10
-		if frameType <= 2 {
+		if frameType <= 2 { // 如果是视频帧，尾部长度是14
 			tailLen = 14
 		}
 		tail := make([]byte, tailLen)
 		if _, err := io.ReadFull(r.r, tail); err != nil {
 			return Packet{}, err
 		}
+		// 获取 payload 长度
 		length := int(binary.BigEndian.Uint16(tail[tailLen-2:]))
 		payload := make([]byte, length)
 		if _, err := io.ReadFull(r.r, payload); err != nil {
 			return Packet{}, err
 		}
+		// 获取到真实的手机号， 左侧的0自动去掉。
 		phone := bcdString(header[8 : 8+phoneLen])
 		if phone == "" || fragment > 3 {
 			continue
@@ -119,12 +121,12 @@ func (r *Reader) Read() (Packet, error) {
 			Channel:     header[8+phoneLen], // 通道编号
 			PayloadType: header[5] & 0x7f,   // 可以从中获取到编码信息0x98是h264 0x99是h265
 			// 1是G.721   2是G.722  3是G.723  ...
-			FrameType: frameType,           // 比如 0（关键帧）  1  2 是视频帧
-			Fragment:  fragment,            // 分包类型
-			Marker:    header[5]&0x80 != 0, // M标记， 其和Fragment有一些重复。Fragment的信息更丰富一些
-			Sequence:  binary.BigEndian.Uint16(header[6:8]),
-			Timestamp: binary.BigEndian.Uint64(tail[:8]),
-			Payload:   payload,
+			FrameType: frameType,                            // 比如 0（关键帧）  1  2 是视频帧
+			Fragment:  fragment,                             // 分包类型  0x00是完整包  0x01首包  0x02 最后一个分包  0x03 中间的分包
+			Marker:    header[5]&0x80 != 0,                  // M标记， 其和Fragment有一些重复。Fragment的信息更丰富一些
+			Sequence:  binary.BigEndian.Uint16(header[6:8]), // 包序列号
+			Timestamp: binary.BigEndian.Uint64(tail[:8]),    // 时间戳
+			Payload:   payload,                              //负载
 		}, nil
 	}
 }
@@ -168,21 +170,23 @@ type Frame struct {
 
 // Push 按分包标志和 RTP M 位组帧；未收齐时返回 nil。
 func (a *Assembler) Push(p Packet) (*Frame, error) {
+	// 只处理 h264/h265的视频帧， 其他的直接抛弃
 	if p.FrameType > 2 || (p.PayloadType != 98 && p.PayloadType != 99) {
 		return nil, nil
 	}
 	start := p.Fragment == 0 || p.Fragment == 1
 	// 新帧开始或包的流标识发生变化时，舍弃尚未完成的旧帧。
 	if start || (a.active && (a.phone != p.Phone || a.channel != p.Channel || a.codec != p.PayloadType || a.timestamp != p.Timestamp)) {
-		a.data = a.data[:0]
+		a.data = a.data[:0] // 通过创建一个空切片然后赋值过去，清空数据
 		a.active = false
 	}
 	if !a.active {
+		// 这个IF 一般不会触发
 		if p.Fragment == 2 || p.Fragment == 3 {
 			return nil, nil
 		}
 		a.phone, a.channel, a.codec, a.timestamp = p.Phone, p.Channel, p.PayloadType, p.Timestamp
-		a.key, a.active = p.FrameType == 0, true
+		a.key, a.active = (p.FrameType == 0), true
 	} else if p.Sequence != a.seq+1 {
 		// TCP 保证字节顺序，但设备仍可能漏发某个 RTP 序号。
 		a.data = a.data[:0]
@@ -200,7 +204,13 @@ func (a *Assembler) Push(p Packet) (*Frame, error) {
 	if p.Fragment != 0 && p.Fragment != 3 && !p.Marker {
 		return nil, nil
 	}
-	f := &Frame{Phone: a.phone, Channel: a.channel, Codec: a.codec, Timestamp: a.timestamp, Key: a.key, Data: append([]byte(nil), a.data...)}
+	// 返回一帧的完整数据
+	f := &Frame{Phone: a.phone,
+		Channel:   a.channel,
+		Codec:     a.codec,
+		Timestamp: a.timestamp,
+		Key:       a.key,
+		Data:      append([]byte(nil), a.data...)}
 	a.data = a.data[:0]
 	a.active = false
 	return f, nil
