@@ -238,12 +238,15 @@ type Server struct {
 	streams    map[Key]*stream
 	inviting   map[Key]bool  // 同一路流只允许一个取流重试协程。
 	nextOwner  atomic.Uint64 // 为每个设备连接分配唯一编号。
-	httpClient *http.Client  // 取流请求使用 2 秒超时。
+	httpClient *http.Client  // 取流请求使用 4 秒超时。
 }
 
 // New 创建服务实例；视频帧只保存在本进程内存中。
 func New(cfg Config) *Server {
-	return &Server{cfg: cfg, streams: make(map[Key]*stream), inviting: make(map[Key]bool), httpClient: &http.Client{Timeout: 2 * time.Second}}
+	return &Server{cfg: cfg,
+		streams:    make(map[Key]*stream),
+		inviting:   make(map[Key]bool),
+		httpClient: &http.Client{Timeout: 4 * time.Second}}
 }
 
 // get 查找或创建码流；持有注册表锁时更新最后使用时间。
@@ -279,15 +282,22 @@ func (s *Server) pruneIdle() {
 // 每个设备连接与 HTTP 观众由独立 goroutine 处理。
 func (s *Server) Serve(ctx context.Context) error {
 	main, err := net.Listen("tcp", s.cfg.MainAddr)
+	// 启动主码流TCP server
 	if err != nil {
 		return fmt.Errorf("main listener: %w", err)
+	} else {
+		fmt.Println("main stream listen on", s.cfg.MainAddr)
 	}
 	sub, err := net.Listen("tcp", s.cfg.SubAddr)
 	if err != nil {
 		main.Close()
 		return fmt.Errorf("sub listener: %w", err)
+	} else {
+		fmt.Println("sub stream listen on", s.cfg.SubAddr)
 	}
-	httpServer := &http.Server{Addr: s.cfg.HTTPAddr, Handler: s, ReadHeaderTimeout: 5 * time.Second}
+	httpServer := &http.Server{Addr: s.cfg.HTTPAddr,
+		Handler:           s,
+		ReadHeaderTimeout: 8 * time.Second}
 	go func() { <-ctx.Done(); main.Close(); sub.Close(); _ = httpServer.Shutdown(context.Background()) }()
 	go func() {
 		ticker := time.NewTicker(time.Minute)
@@ -381,8 +391,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid channel", http.StatusBadRequest)
 		return
 	}
-	key := Key{m[1], byte(channel), byte(m[3][0] - '0')}
-	st := s.get(key)
+	phone := m[1]
+	//aa := '2' - '1'
+	key := Key{phone, byte(channel), byte(m[3][0] - '0')}
+	st := s.get(key) // 获取一个stream对象
+	// 得到历史Frames列表，Frame通道，和active标识(当前流是否可用)
 	history, ch, active := st.subscribe()
 	defer st.unsubscribe(ch)
 	if !active {
@@ -497,19 +510,22 @@ func (s *Server) invite(key Key) {
 		for i := 0; i < s.cfg.InviteRetries; i++ {
 			st := s.get(key)
 			st.mu.Lock()
-			active := st.owner != 0
+			active := (st.owner != 0)
 			st.mu.Unlock()
 			if active {
 				return
 			}
-			body := map[string]any{"clientId": key.Phone, "channelNo": key.Channel}
+			body := map[string]any{"clientId": key.Phone,
+				"channelNo": key.Channel}
 			if s.cfg.StreamIP != "" {
 				body["ip"] = s.cfg.StreamIP
 			}
 			data, _ := json.Marshal(body)
-			resp, err := s.httpClient.Post(s.cfg.InviteURL, "application/json", bytes.NewReader(data))
+			resp, err := s.httpClient.Post(s.cfg.InviteURL,
+				"application/json",
+				bytes.NewReader(data))
 			if err != nil {
-				log.Printf("invite %v: %v", key, err)
+				log.Printf("invite %v: error!!!  %v", key, err)
 			} else {
 				io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				resp.Body.Close()
