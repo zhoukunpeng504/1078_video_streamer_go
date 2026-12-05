@@ -55,8 +55,14 @@ type stream struct {
 }
 
 // newStream 创建一路空码流，先建立观众队列，再等待设备推流。
-func newStream() *stream { return &stream{subs: make(map[chan Frame]struct{}), lastUsed: time.Now()} }
+func newStream() *stream {
+	// make 常用来初始化 slice map  chan， 这里创建一个{Frame: struct}的map
+	// 然后用这个map初始化了stream，最后返回了一个指针
+	return &stream{subs: make(map[chan Frame]struct{}),
+		lastUsed: time.Now()}
+}
 
+// stream结构体的publish方法
 // publish 更新参数集和 GOP，再把同一份 FLV Tag 分发到所有观众队列。
 // 慢观众的队列满时只关闭该观众，不阻塞设备收流和其他观众。
 func (s *stream) publish(owner uint64, input *jt1078.Frame) {

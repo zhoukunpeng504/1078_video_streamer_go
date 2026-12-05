@@ -28,10 +28,15 @@ type Packet struct {
 
 // Reader 按包头声明的长度读取负载，而不是搜索下一个同步标识；
 // 视频数据本身也可能包含与同步标识相同的字节。
-type Reader struct{ r *bufio.Reader }
+type Reader struct {
+	r *bufio.Reader
+}
 
 // NewReader 为一个 TCP 连接创建带缓冲的包读取器。
-func NewReader(r io.Reader) *Reader { return &Reader{r: bufio.NewReaderSize(r, 64*1024)} }
+func NewReader(r io.Reader) *Reader {
+	return &Reader{r: bufio.NewReaderSize(r, 64*1024)}
+
+}
 
 // Read 从字节流中读取一个完整包；无效的手机号或分包标志会被跳过。
 func (r *Reader) Read() (Packet, error) {
